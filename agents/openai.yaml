@@ -1,0 +1,4 @@
+interface:
+  display_name: "macOS Cleaner"
+  short_description: "Read-only macOS APFS disk audit and gated cleanup"
+  default_prompt: "Use $macos-cleaner to run a read-only diagnosis of what is consuming disk space on this Mac before proposing a gated cleanup plan."

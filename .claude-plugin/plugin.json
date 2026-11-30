@@ -1,0 +1,9 @@
+{
+  "name": "macos-cleaner",
+  "description": "Read-only macOS disk auditing, APFS copy-on-write clone accounting, and mechanically gated cleanup planning skill.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Ferryyer"
+  },
+  "skills": ["."]
+}

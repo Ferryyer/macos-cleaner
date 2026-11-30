@@ -1,6 +1,10 @@
 # macos-cleaner
 
-A Codex skill and Python 3 standard-library toolkit for **read-only macOS disk auditing, APFS copy-on-write (CoW) accounting, and mechanically gated cleanup planning**.
+[![skills.sh](https://skills.sh/b/Ferryyer/macos-cleaner?style=flat-square)](https://skills.sh/Ferryyer/macos-cleaner)
+
+An open Agent Skill and Python 3 standard-library toolkit for **read-only macOS disk auditing, APFS copy-on-write (CoW) accounting, and mechanically gated cleanup planning**.
+
+> **中文简介**：零第三方运行时依赖的 macOS 磁盘空间只读诊断、APFS 写时复制（`cp -c` / `clonefile`）共享块物理释放核算与机械门控清理 Agent Skill，覆盖缓存/日志、`*.code_sign_clone`、Docker/OrbStack 稀疏镜像与 Apple 内容缓存，通过 `check_gate_plan.py` 强制拦截高危 `prune` 命令与虚报释放空间。
 
 `macos-cleaner` separates observation from mutation: it diagnoses where physical disk space is actually allocated before any state changes, refuses to equate nominal `du` totals with guaranteed physical release on APFS clones or sparse VM images, and enforces a strict Phase 2 entry-gate check (`scripts/check_gate_plan.py`) before any cleanup plan is proposed.
 
@@ -77,18 +81,22 @@ A Codex skill and Python 3 standard-library toolkit for **read-only macOS disk a
 └── tests/                            # Unit tests & gate-checker calibration fixtures
 ```
 
-## Codex Skill Installation
+## Agent Skill Installation (Claude Code / Codex / Cursor / Antigravity)
 
-Clone the repository directly into your Codex skills directory:
+Install with the Agent Skills CLI (recommended):
 
 ```bash
-git clone <repo-url> ~/.codex/skills/macos-cleaner
+npx skills add Ferryyer/macos-cleaner
 ```
 
-Or clone elsewhere and symlink it into `~/.codex/skills/macos-cleaner`:
+Or clone/symlink directly into your Codex skills directory:
 
 ```bash
-git clone <repo-url> ~/Projects/macos-cleaner
+git clone https://github.com/Ferryyer/macos-cleaner.git ~/.codex/skills/macos-cleaner
+```
+
+```bash
+git clone https://github.com/Ferryyer/macos-cleaner.git ~/Projects/macos-cleaner
 ln -s ~/Projects/macos-cleaner ~/.codex/skills/macos-cleaner
 ```
 

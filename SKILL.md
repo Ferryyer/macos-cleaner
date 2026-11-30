@@ -1,10 +1,12 @@
 ---
 name: macos-cleaner
 description: >-
-  Diagnoses and safely reclaims macOS disk space: caches, logs, app remnants, large/duplicate files,
-  Docker/OrbStack, Chromium code-sign clones, developer caches. Use when a Mac is low on storage,
-  shows “Caching needs more space”, or before deleting anything to avoid data loss. Not for
-  Windows/Linux or permission issues (use macos-permissions).
+  Diagnose and safely reclaim macOS (APFS) disk space across ~/Library/Caches, logs, app remnants, large/duplicate files, Docker/OrbStack sparse images, Apple Content Caching (AssetCacheManagerUtil), and Chromium *.code_sign_clone directories with read-only-first auditing and check_gate_plan.py mechanical gating.
+  Use when a Mac is low on storage, shows "Caching needs more space", needs APFS copy-on-write (cp -c / clonefile) vs physical df release accounting, or mid-task before deleting build/cache artifacts to prevent data loss.
+  触发词：macOS 磁盘空间清理与占用诊断、APFS 克隆共享块物理释放核算、Docker/OrbStack 与 code_sign_clone 安全清理、门控删除方案校验。
+  Do NOT use on Windows/Linux, with Docker/uv/npm prune-family commands, for permission troubleshooting (use macos-permissions), or for silent unapproved deletion.
+license: MIT
+compatibility: macOS with APFS, Python 3.9+ standard library (uv optional for script/test runner)
 ---
 
 # macOS Cleaner
@@ -12,6 +14,8 @@ description: >-
 Diagnose the actual source of disk pressure, reclaim only approved space, and prove that the cleanup did not damage user data or co-resident services.
 
 ## Entry router
+
+**Anti-eager-read rule:** Identify the active storage subsystem first and open only its matching reference file (`cleanup_targets.md` opens at the Phase 2 entry gate); never preload all 11 files in `references/` or run broad scans at startup.
 
 Choose the narrowest path that can answer the request:
 
@@ -282,6 +286,16 @@ For a local target whose before snapshot was captured by the helper, generate th
 ```bash
 uv run scripts/cleanup_report.py --snapshot after --compare
 ```
+
+## Runtime & Script Exit-Code Dispatch
+
+| Script / probe state | Meaning & required next step |
+| --- | --- |
+| `analyze_caches.py` exits `1` | Incomplete measurement or unresolved developer paths; retain `unknown` entries as lower bounds and never report unreadable paths as `0` bytes. |
+| Large-file scanner exits `1` or prints `INCOMPLETE SCAN` | `find`/`stat` hit permission errors or timeout; preserve partial findings with the incomplete warning and never claim "No large files found". |
+| `check_gate_plan.py` exits non-zero or reports `0` examined commands / incomplete coverage | Plan-side rule violation or unrecognized destructive command form; fix `<gate-table.md>` / `<plan.md>` (never weaken the checker or treat unchecked commands as approved). |
+| SSH `osascript` 1-second Finder Trash probe times out / hangs | Headless AppleEvents lack Automation consent; switch to same-volume `_quarantine-<date>/` `mv` + `MANIFEST` and seek separate approval before permanent removal. |
+| `safe_delete.py` invoked on multiple approved paths | Interactive batch parser expects `all`, an index list, or `none` (piping `yes` sends `y` and cancels the batch); pass `all` only when every target has explicit irreversible-deletion approval. |
 
 ## Resources
 
