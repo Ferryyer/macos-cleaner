@@ -1,0 +1,18 @@
+[project]
+name = "macos-cleaner"
+version = "0.1.0"
+description = "Read-only macOS disk diagnostics, APFS copy-on-write clone accounting, and guarded cleanup planning skill"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["scripts"]
+testpaths = ["tests"]
+addopts = "-ra"

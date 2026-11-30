@@ -1,0 +1,113 @@
+# macos-cleaner
+
+A Codex skill and Python 3 standard-library toolkit for **read-only macOS disk auditing, APFS copy-on-write (CoW) accounting, and mechanically gated cleanup planning**.
+
+`macos-cleaner` separates observation from mutation: it diagnoses where physical disk space is actually allocated before any state changes, refuses to equate nominal `du` totals with guaranteed physical release on APFS clones or sparse VM images, and enforces a strict Phase 2 entry-gate check (`scripts/check_gate_plan.py`) before any cleanup plan is proposed.
+
+## Core Capabilities
+
+### 1. Read-Only Disk Auditing
+- **Baseline & growth attribution**: Captures host identity, macOS version, boot time, swap usage, and `/System/Volumes/Data` allocation (`df -k` / `df -h`).
+- **Bounded cache & developer environment scanning**:
+  - `scripts/analyze_caches.py` (`--user-only`, `--include-dev`, `--min-size`) inventories `~/Library/Caches`, `~/Library/Logs`, and developer caches while keeping failed/inaccessible reads explicitly marked as `unknown` rather than `0`.
+  - `scripts/analyze_dev_env.py` inspects Docker, package managers, and common project roots.
+  - `scripts/find_app_remnants.py` surfaces candidate remnants across `/Applications`, `~/Applications`, and `~/Library` state directories.
+  - `scripts/analyze_large_files.py` (`--threshold`, `--path`) discovers large files inside an explicitly approved root; incomplete `find`/`stat` passes exit `1` rather than reporting a false clean state.
+  - `scripts/cleanup_report.py` records local before/after snapshots for `/System/Volumes/Data` (or an explicit `--volume`).
+
+### 2. APFS CoW Clone Accounting & Guarded Path Preservation
+- **Copy-verb & extent awareness**: Distinguishes independent copies (`cp`), APFS clonefile copies (`cp -c` / `cp -cR`), hard links (`ln`), and local APFS snapshots (`tmutil`), preventing false promises where deleting a clone frees `≈0` bytes on `df`.
+- **`scripts/stream_accounting.py`**: Classifies bounded native observations to calculate internal full-clone allocation upper bounds.
+- **`scripts/apfs_cow.py` (`prepare` / `check` / `execute`)**: Preserves explicitly authorized, inactive identical local files via native macOS `copyfile`/clone primitives (`_apfs_core.py`, `_apfs_native.py`), metadata verification, per-item `lsof` checks, atomic `renamex_np` swaps, pinned rollback, and `--approved-manifest-sha256` gating.
+- **`scripts/batch_budget.py`**: Evaluates pilot timing, remaining reclaim ceiling, and free-space targets before scaling a batch.
+
+### 3. Chromium `*.code_sign_clone` Analysis
+- **`scripts/analyze_code_sign_clones.py`**: Inventories current-user `*.code_sign_clone/code_sign_clone.*` directories under `DARWIN_USER_TEMP_DIR` sibling `X/` (or an explicit `/private/var/folders/...` root).
+- Uses canonical `lsof +D` scans to separate **active**, **inactive**, and **unknown** children, reports `du` totals strictly as path-accounted allocation, and supports `--write-manifest` only after explicit approval of an exact candidate SHA-256 hash.
+
+### 4. Docker & OrbStack Analysis
+- Follows `references/docker_analysis.md` for per-object inspection (`docker system df -v`, `docker images`, `docker ps -a`, `docker volume ls`, `docker builder du`) without ever using `prune`-family commands (`system prune`, `image prune`, `volume prune`, `builder prune`, `buildx prune`).
+- Treats `UNIQUE SIZE` as an upper bound rather than guaranteed host reclaim, requires cross-checking container/volume references (including database directories), and accounts for OrbStack's sparse `data.img.raw` file and lagged automatic TRIM behavior.
+
+### 5. Apple Content Caching Diagnostics
+- Follows `references/apple_content_caching.md` using `AssetCacheManagerUtil status` / `settings` / `-j status` / `isActivated`.
+- Distinguishes logical `CacheUsed` / `PersonalCacheUsed` from physical `ActualCacheUsed`, cross-checks the configured `DataPath` with `du -sk`, and separates service deactivation from cache flushing.
+
+### 6. Guarded Deletion Gate Plans
+- **`scripts/check_gate_plan.py`**: Mechanically enforces the Phase 2 entry gate over a Markdown classification table (`--table`) and plan (`--plan`) before any proposal is sent:
+  - Verifies verbatim governing-rule quotes against `SKILL.md` and `references/*.md`.
+  - Enforces preserve-by-default rules (`~/.cache/uv`, `~/.npm/_cacache`, Playwright browsers, etc.) and blocks unsanctioned category-wide commands (`uv cache prune`, `npm cache clean`, Docker `prune` family).
+  - Checks target coverage across recognized destructive commands (including Finder Trash `osascript`, `_quarantine-` `mv` fallbacks, and `safe_delete.py` invocations) and validates release-ranking discipline and tool version/semantics checks.
+  - Supports `--copy-budget <manifest.json>` to verify destination free-space headroom before backups or archives.
+- **`scripts/safe_delete.py`**: Legacy interactive permanent-deletion helper with canonical path resolution and a hard denylist for system and credential roots (`/`, `/System`, `/usr`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library/Keychains`). Recoverable Finder Trash moves or same-volume `_quarantine-<date>/` moves are preferred for approved ordinary files.
+
+## Repository Structure
+
+```text
+.
+├── SKILL.md                          # Core skill workflow & phase contract
+├── pyproject.toml                    # Python metadata & pytest configuration
+├── LICENSE                           # MIT License
+├── references/                       # Domain playbooks & safety contracts
+│   ├── apfs-shared-blocks.md
+│   ├── apple_content_caching.md
+│   ├── batch-selection.md
+│   ├── chromium_code_sign_clones.md
+│   ├── cleanup_targets.md
+│   ├── docker_analysis.md
+│   ├── growth_attribution.md
+│   ├── mole_integration.md
+│   ├── proving-redundancy-before-deletion.md
+│   ├── report_templates.md
+│   └── safety_rules.md
+├── scripts/                          # Zero-dependency Python 3 utilities
+│   ├── _apfs_core.py
+│   ├── _apfs_native.py
+│   ├── analyze_caches.py
+│   ├── analyze_code_sign_clones.py
+│   ├── analyze_dev_env.py
+│   ├── analyze_large_files.py
+│   ├── apfs_cow.py
+│   ├── batch_budget.py
+│   ├── check_gate_plan.py
+│   ├── cleanup_report.py
+│   ├── find_app_remnants.py
+│   ├── safe_delete.py
+│   └── stream_accounting.py
+└── tests/                            # Unit tests & gate-checker calibration fixtures
+```
+
+## Codex Skill Installation
+
+Clone the repository directly into your Codex skills directory:
+
+```bash
+git clone <repo-url> ~/.codex/skills/macos-cleaner
+```
+
+Or clone elsewhere and symlink it into `~/.codex/skills/macos-cleaner`:
+
+```bash
+git clone <repo-url> ~/Projects/macos-cleaner
+ln -s ~/Projects/macos-cleaner ~/.codex/skills/macos-cleaner
+```
+
+## Running Tests
+
+All runtime scripts use the Python 3 standard library (`>= 3.9`, no external runtime dependencies).
+
+Run the test suite with `unittest`:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Or with `pytest` via `uv`:
+
+```bash
+uv run --with pytest pytest -v
+```
+
+## License
+
+[MIT](LICENSE)
