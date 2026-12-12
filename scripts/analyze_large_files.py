@@ -11,10 +11,11 @@ Options:
     --limit        Maximum number of results (default: 50)
 """
 
-import os
-import sys
 import argparse
+import os
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -82,6 +83,11 @@ def categorize_file(path):
     return ('Other', '📄', 'Review before deleting')
 
 
+def display_name(text):
+    """Keep whitespace and control characters unambiguous on one terminal line."""
+    return text if text.isprintable() and text == text.strip() else repr(text)
+
+
 def find_large_files(search_path, threshold_bytes, limit):
     """
     Find files larger than threshold using find command.
@@ -89,16 +95,13 @@ def find_large_files(search_path, threshold_bytes, limit):
     Args:
         search_path: Path to search
         threshold_bytes: Minimum size in bytes
-        limit: Maximum results
+        limit: Maximum results, or None for the full count
 
     Returns:
         (files, issues) where files is a list of (path, size_bytes) tuples and
         issues lists every reason the scan is incomplete (empty means the scan
         completed and the result is authoritative).
     """
-    # Convert bytes to 512-byte blocks (find -size uses 512-byte blocks)
-    threshold_blocks = threshold_bytes // 512
-
     # Exclude common directories to avoid
     exclude_dirs = [
         '.Trash',
@@ -109,48 +112,53 @@ def find_large_files(search_path, threshold_bytes, limit):
         '__pycache__'
     ]
 
-    # Build find command
-    cmd = ['find', search_path, '-type', 'f', '-size', f'+{threshold_blocks}']
+    # A relative name starting with a find expression must stay a path.
+    root = os.fspath(search_path)
+    if root.startswith(('-', '!', '(')):
+        root = os.path.join('.', root)
+    cmd = ['find', root, '-type', 'f', '-size', f'+{threshold_bytes}c']
 
     # Add exclusions
     for exclude in exclude_dirs:
         cmd.extend(['-not', '-path', f'*/{exclude}/*'])
+    cmd.append('-print0')
 
     issues = []
-    output = ''
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=120
-        )
+        result = subprocess.run(cmd, capture_output=True, timeout=120, check=False)
     except subprocess.TimeoutExpired as expired:
         issues.append("find timed out; partial results below are incomplete")
-        # TimeoutExpired output remains bytes even when text=True was requested.
-        output = os.fsdecode(expired.stdout or b'')
+        output = expired.stdout or b''
+    except OSError as error:
+        return [], [f'could not run find ({error.strerror}), scan incomplete']
     else:
         if result.returncode != 0:
-            detail = (result.stderr or '').strip().splitlines()
-            reason = detail[0] if detail else f'exit status {result.returncode}'
+            detail = os.fsdecode(result.stderr or b'').strip().splitlines()
+            reason = display_name(detail[0]) if detail else f'exit status {result.returncode}'
             issues.append(f'find reported errors ({reason}); results are incomplete')
         output = result.stdout
 
+    # A timeout can cut the last path mid-name. Never stat that prefix.
+    records = output.split(b'\0')
+    if records.pop() and not issues:
+        issues.append('find returned an incomplete path')
     files = []
-    for line in output.strip().split('\n'):
-        if not line:
+    for record in records:
+        if not record:
             continue
-        path = Path(line)
+        path = Path(os.fsdecode(record))
         try:
-            size = path.stat().st_size
+            info = path.lstat()
         except OSError:
-            issues.append(f'could not measure file: {line}')
+            issues.append(f'could not measure file: {display_name(str(path))}')
             continue
-        files.append((path, size))
+        if not stat.S_ISREG(info.st_mode):
+            issues.append(f'file type changed during scan: {display_name(str(path))}')
+            continue
+        files.append((path, info.st_size))
 
-    # Sort by size descending
-    files.sort(key=lambda x: x[1], reverse=True)
-    return files[:limit], issues
+    files.sort(key=lambda item: (-item[1], item[0]))
+    return (files if limit is None else files[:limit]), issues
 
 
 def main():
@@ -175,16 +183,22 @@ def main():
         help='Maximum number of results (default: 50)'
     )
     args = parser.parse_args()
+    if not args.path:
+        parser.error('--path must not be empty')
+    if args.limit < 1:
+        parser.error('--limit must be at least 1')
+    if args.threshold < 0:
+        parser.error('--threshold cannot be negative')
 
     threshold_bytes = args.threshold * 1024 * 1024
     search_path = os.path.expanduser(args.path)
 
     print(f"🔍 Searching for files larger than {args.threshold} MB")
-    print(f"📂 Search path: {search_path}")
+    print(f"📂 Search path: {display_name(search_path)}")
     print("=" * 80)
     print("This may take a few minutes...\n")
 
-    large_files, scan_issues = find_large_files(search_path, threshold_bytes, args.limit)
+    large_files, scan_issues = find_large_files(search_path, threshold_bytes, None)
 
     if scan_issues:
         print("\n⚠️  INCOMPLETE SCAN — results may be missing entries:")
@@ -207,6 +221,10 @@ def main():
         return 0
 
     print(f"\n📦 Found {len(large_files)} large files")
+    if len(large_files) > args.limit:
+        print(f"Showing {args.limit} of {len(large_files)} matches. Totals cover the displayed rows only.")
+        large_files = large_files[:args.limit]
+    print("Sizes are logical file lengths. Physical space released may differ.")
     print("=" * 80)
     print(f"{'#':<4} {'Size':<12} {'Type':<12} {'Location'}")
     print("-" * 80)
@@ -225,11 +243,7 @@ def main():
         except ValueError:
             display_path = str(path)
 
-        # Truncate long paths
-        if len(display_path) > 45:
-            display_path = display_path[:42] + "..."
-
-        print(f"{i:<4} {format_size(size):<12} {icon} {category:<10} {display_path}")
+        print(f"{i:<4} {format_size(size):<12} {icon} {category:<10} {display_name(display_path)}")
 
         # Track by category
         if category not in by_category:

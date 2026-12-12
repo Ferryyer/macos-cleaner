@@ -6,7 +6,27 @@ An open Agent Skill and Python 3 standard-library toolkit for **read-only macOS 
 
 > **中文简介**：零第三方运行时依赖的 macOS 磁盘空间只读诊断、APFS 写时复制（`cp -c` / `clonefile`）共享块物理释放核算与机械门控清理 Agent Skill，覆盖缓存/日志、`*.code_sign_clone`、Docker/OrbStack 稀疏镜像与 Apple 内容缓存，通过 `check_gate_plan.py` 强制拦截高危 `prune` 命令与虚报释放空间。
 
-`macos-cleaner` separates observation from mutation: it diagnoses where physical disk space is actually allocated before any state changes, refuses to equate nominal `du` totals with guaranteed physical release on APFS clones or sparse VM images, and enforces a strict Phase 2 entry-gate check (`scripts/check_gate_plan.py`) before any cleanup plan is proposed.
+## Try a read-only scan · 只读示例
+
+From the repository root, run this Python 3.9+ command on the bundled test files. The zero threshold makes the small examples visible. The command only reads file metadata in the named directory.
+
+```bash
+python3 scripts/analyze_large_files.py --path tests/fixtures/corpus --threshold 0 --limit 2
+```
+
+The example prints five matches and lists the two largest. Selected lines from the report follow.
+
+```text
+📦 Found 5 large files
+Showing 2 of 5 matches. Totals cover the displayed rows only.
+Sizes are logical file lengths. Physical space released may differ.
+1    21.8 KB      📄 Other      tests/fixtures/corpus/known-good-arm1.md
+2    7.2 KB       📄 Other      tests/fixtures/corpus/known-good-round2-plan.md
+```
+
+在仓库根目录运行上面的命令，只查看自带的测试目录。示例中匹配 5 个文件，仅显示最大的 2 个，小计也只覆盖这两项。换成自己的路径前，请确认扫描范围。文件长度不代表 APFS 实际可释放空间。出现 `INCOMPLETE SCAN` 和退出码 1 时，结果可能有遗漏。
+
+Use a different `--path` only with approval for that exact scope. Exit 1 with `INCOMPLETE SCAN` means findings may be missing. Review the [cleanup gates](SKILL.md) separately before proposing any changes.
 
 ## Core Capabilities
 
