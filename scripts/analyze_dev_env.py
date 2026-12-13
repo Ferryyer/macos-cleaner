@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Analyze development environment and find cleanable resources.
+Report observed development allocations within an approved scope.
 
 Checks:
 - Docker (images, containers, volumes, build cache)
@@ -23,21 +23,25 @@ use the dedicated commands/reference instead of this aggregate helper.
 
 import json
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
+from decimal import Decimal, localcontext
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 
 def format_size(bytes_size):
     """Convert bytes to human-readable format."""
     if bytes_size is None:
         return "Unknown"
-    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+    for unit in ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB', 'ZiB']:
         if bytes_size < 1024.0:
             return f"{bytes_size:.1f} {unit}"
         bytes_size /= 1024.0
-    return f"{bytes_size:.1f} PB"
+    return f"{bytes_size:.1f} YiB"
 
 
 def run_command(cmd):
@@ -50,9 +54,9 @@ def run_command(cmd):
             timeout=30
         )
         if result.returncode == 0:
-            return result.stdout.strip()
+            return result.stdout.removesuffix('\n')
         return None
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return None
 
 
@@ -70,146 +74,162 @@ def get_dir_size(path):
     return int(fields[0]) * 1024
 
 
+def docker_bytes(value):
+    """Read a rounded Docker size. Missing or malformed values are unknown."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'([0-9]{1,20}(?:\.[0-9]{1,12})?)[ \t]*(B|kB|[KMGTPEZY]i?B)', value.strip())
+    if not match:
+        return None
+    amount, unit = match.groups()
+    power = 0 if unit == 'B' else 'KMGTPEZY'.index(unit[0].upper()) + 1
+    multiplier = 1024 if unit.endswith('iB') else 1000
+    with localcontext() as ctx:
+        ctx.prec = 64  # Keep the full significand even for the largest supported units.
+        size = Decimal(amount) * multiplier ** power
+        rounded = round(size)
+    return None if size and not rounded else rounded
+
+
+def image_allocation(output):
+    """Accept one Images aggregate, without adding rows or reclaim estimates."""
+    sizes = []
+    for line in (output or '').splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(row, dict) or not isinstance(row.get('Type'), str):
+            return None
+        if row['Type'] == 'Images':
+            sizes.append(row.get('Size'))
+    return sizes[0] if len(sizes) == 1 else None
+
+
+def docker_list(*args):
+    output = run_command(['docker', *args])
+    if output is None:
+        return None
+    return list(dict.fromkeys(line.strip() for line in output.splitlines() if line.strip()))
+
+
+def count_text(items):
+    return 'Unknown' if items is None else str(len(items))
+
+
+class DockerReport(NamedTuple):
+    image_bytes: Optional[int] = None
+    incomplete: bool = False
+
+
 def check_docker():
-    """Check Docker resources."""
+    """Report separate Docker observations without estimating APFS savings."""
     print("\n🐳 Docker Resources")
     print("=" * 50)
 
-    # Check if Docker is installed
-    if not run_command(['which', 'docker']):
-        print("   Docker not installed or not in PATH")
-        return 0
-
-    # Check if Docker daemon is running
+    if not shutil.which('docker'):
+        print("   Docker CLI not found on PATH, skipped")
+        return DockerReport()
     if not run_command(['docker', 'info']):
-        print("   Docker daemon not running")
+        print("   Unknown (cannot read Docker engine metadata)")
+        return DockerReport(incomplete=True)
+
+    images = docker_list('images', '--no-trunc', '-q')
+    print(f"\n📦 Distinct image IDs   {count_text(images)}")
+    # Even an empty tag listing can coexist with allocated engine layers.
+    raw = image_allocation(run_command(['docker', 'system', 'df', '--format', '{{json .}}']))
+    image_bytes = docker_bytes(raw)
+    if image_bytes is None:
+        print("   Engine-reported image allocation   Unknown")
+    else:
+        print(f"   Engine-reported image allocation   {raw.strip()} (about {format_size(image_bytes)})")
+    print("   Host physical release is unknown. Image layers can be shared.")
+
+    containers = docker_list('ps', '-a', '-q')
+    exited = docker_list('ps', '-a', '-f', 'status=exited', '-q')
+    print(f"\n📦 Containers   {count_text(containers)} total, {count_text(exited)} exited")
+
+    volumes = docker_list('volume', 'ls', '-q')
+    print(f"\n📦 Volumes   {count_text(volumes)}")
+    if volumes:
+        for volume in volumes[:5]:
+            print(f"   - {volume!r}")
+        if len(volumes) > 5:
+            print(f"   ... and {len(volumes) - 5} more")
+
+    output = run_command(['docker', 'buildx', 'du'])
+    totals = [line.partition(':')[2].strip() for line in (output or '').splitlines()
+              if line.strip().startswith('Total:')]
+    builder = totals[0] if len(totals) == 1 else None
+    builder_bytes = docker_bytes(builder)
+    if builder_bytes is None:
+        print("\n📦 Build cache   Unknown")
+    else:
+        print(f"\n📦 Build cache   {builder} (about {format_size(builder_bytes)})")
+    print("   This metadata does not establish whether any object is safe to remove.")
+    incomplete = any(item is None for item in
+                     (images, image_bytes, containers, exited, volumes, builder_bytes))
+    return DockerReport(image_bytes, incomplete)
+
+
+def cache_size(label, command):
+    """Measure a single reported cache root. Skip absent tools and missing directories."""
+    print(f"\n📦 {label} cache")
+    print("=" * 50)
+    if not shutil.which(command[0]):
+        print("   Tool not found on PATH, skipped")
         return 0
 
-    total_size = 0
+    raw = run_command(command)
+    if not raw or any(char in raw for char in '\n\r\0'):
+        print("   Unknown (no unambiguous cache path)")
+        return None
 
-    # Images
-    images_output = run_command(['docker', 'images', '-q'])
-    if images_output:
-        image_count = len(images_output.split('\n'))
-        print(f"\n📦 Images: {image_count}")
+    path = Path(raw)
+    if not path.is_absolute() or '..' in path.parts:
+        print("   Unknown (expected an absolute cache path)")
+        return None
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        print("   Cache directory absent")
+        return 0
+    except OSError:
+        print("   Unknown (cannot inspect cache directory)")
+        return None
 
-        # Get size estimate
-        system_output = run_command(['docker', 'system', 'df', '--format', '{{json .}}'])
-        if system_output:
-            for line in system_output.split('\n'):
-                try:
-                    data = json.loads(line)
-                    if data.get('Type') == 'Images':
-                        size_str = data.get('Size', '')
-                        # Parse size (format like "1.2GB")
-                        if 'GB' in size_str:
-                            size = float(size_str.replace('GB', '')) * 1024 * 1024 * 1024
-                        elif 'MB' in size_str:
-                            size = float(size_str.replace('MB', '')) * 1024 * 1024
-                        else:
-                            size = 0
-                        print(f"   Engine-reported image allocation: {format_size(size)}")
-                        print("   Host physical release is unknown until exact-object analysis")
-                        total_size += size
-                except (json.JSONDecodeError, ValueError):
-                    pass
+    if not stat.S_ISDIR(mode):
+        print("   Unknown (expected a directory, not a file or link)")
+        return None
+    try:
+        resolved = path.resolve(strict=True)
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        print("   Unknown (cannot resolve cache directory)")
+        return None
+    if resolved == home or resolved in home.parents or resolved.parent == resolved:
+        print("   Unknown (reported path is too broad for a cache)")
+        return None
 
-    # Containers
-    containers_output = run_command(['docker', 'ps', '-a', '-q'])
-    if containers_output:
-        container_count = len(containers_output.split('\n'))
-        stopped = run_command(['docker', 'ps', '-a', '-f', 'status=exited', '-q'])
-        stopped_count = len(stopped.split('\n')) if stopped else 0
-        print(f"\n📦 Containers: {container_count} total, {stopped_count} stopped")
-
-    # Volumes
-    volumes_output = run_command(['docker', 'volume', 'ls', '-q'])
-    if volumes_output:
-        volume_count = len(volumes_output.split('\n'))
-        print(f"\n📦 Volumes: {volume_count}")
-
-        # List volumes
-        for volume in volumes_output.split('\n')[:5]:  # Show first 5
-            inspect = run_command(['docker', 'volume', 'inspect', volume])
-            print(f"   - {volume}")
-        if volume_count > 5:
-            print(f"   ... and {volume_count - 5} more")
-
-    # Build cache
-    buildx_output = run_command(['docker', 'buildx', 'du'])
-    if buildx_output and 'Total:' in buildx_output:
-        print(f"\n📦 Build Cache:")
-        for line in buildx_output.split('\n'):
-            if 'Total:' in line:
-                print(f"   {line}")
-
-    print("\n💡 Cleanup: Remove specific images/volumes by ID/name (see SKILL.md)")
-    print("   ⚠️  NEVER use 'docker system prune' -- always specify exact objects")
-
-    return total_size
+    size = get_dir_size(path)
+    print(f"   Cache location   {raw!r}")
+    print(f"   Cache allocation   {format_size(size)}")
+    return size
 
 
 def check_homebrew():
-    """Check Homebrew cache."""
-    print("\n🍺 Homebrew")
-    print("=" * 50)
-
-    if not run_command(['which', 'brew']):
-        print("   Homebrew not installed")
-        return 0
-
-    cache_path = run_command(['brew', '--cache'])
-    if cache_path and os.path.exists(cache_path):
-        size = get_dir_size(cache_path)
-        print(f"   Cache location: {cache_path}")
-        print(f"   Cache size: {format_size(size)}")
-        print(f"\n💡 Cleanup command: brew cleanup -s")
-        return size
-
-    return 0
+    return cache_size('Homebrew', ['brew', '--cache'])
 
 
 def check_npm():
-    """Check npm cache."""
-    print("\n📦 npm")
-    print("=" * 50)
-
-    if not run_command(['which', 'npm']):
-        print("   npm not installed")
-        return 0
-
-    cache_path = run_command(['npm', 'config', 'get', 'cache'])
-    if cache_path and cache_path != 'undefined' and os.path.exists(cache_path):
-        size = get_dir_size(cache_path)
-        print(f"   Cache location: {cache_path}")
-        print(f"   Cache size: {format_size(size)}")
-        print(f"\n💡 Cleanup command: npm cache clean --force")
-        return size
-
-    return 0
+    return cache_size('npm', ['npm', 'config', 'get', 'cache'])
 
 
 def check_pip():
-    """Check pip cache."""
-    print("\n🐍 pip")
-    print("=" * 50)
-
-    # Try pip3 first
-    pip_cmd = 'pip3' if run_command(['which', 'pip3']) else 'pip'
-
-    if not run_command(['which', pip_cmd]):
-        print("   pip not installed")
-        return 0
-
-    cache_dir = run_command([pip_cmd, 'cache', 'dir'])
-    if cache_dir and os.path.exists(cache_dir):
-        size = get_dir_size(cache_dir)
-        print(f"   Cache location: {cache_dir}")
-        print(f"   Cache size: {format_size(size)}")
-        print(f"\n💡 Cleanup command: {pip_cmd} cache purge")
-        return size
-
-    return 0
+    pip_cmd = 'pip3' if shutil.which('pip3') else 'pip'
+    return cache_size('pip', [pip_cmd, 'cache', 'dir'])
 
 
 def find_git_dirs(root):
@@ -296,7 +316,7 @@ def main():
     print("=" * 50)
 
     # Check each component
-    docker_size = check_docker()
+    docker = check_docker()
     brew_size = check_homebrew()
     npm_size = check_npm()
     pip_size = check_pip()
@@ -305,8 +325,8 @@ def main():
     # Summary
     print("\n\n📊 Observed Allocations (Not a Savings Estimate)")
     print("=" * 50)
-    if docker_size:
-        print(f"Docker engine images: {format_size(docker_size)} (host release unknown)")
+    if docker.image_bytes is not None:
+        print(f"Docker engine images: {format_size(docker.image_bytes)} (host release unknown)")
     if brew_size:
         print(f"Homebrew cache:      {format_size(brew_size)}")
     if npm_size:
@@ -316,18 +336,16 @@ def main():
     if git_size:
         print(f"Git history:         {format_size(git_size)} (preserve until independently backed up)")
 
-    print("No combined savings total is computed: these categories have different")
-    print("ownership, rebuild cost, sharing, and host-physical-release semantics.")
+    print("Engine data, caches and Git history can overlap or have different owners.")
+    print("Check volume ownership, rebuild costs and backups before planning any change.")
+    print("Keep Git history. Each target requires separate review and approval.")
 
-    print("\n💡 Next Steps:")
-    print("   1. Review Docker volumes before cleanup (may contain data)")
-    print("   2. Package manager caches are rebuildable; confirm redownload cost")
-    print("   3. Preserve .git history; archive the whole obsolete project")
-
+    if docker.incomplete:
+        print("INCOMPLETE SCAN (Docker metadata)", file=sys.stderr)
     if any(size is None for size in (brew_size, npm_size, pip_size)):
         print("INCOMPLETE SCAN (package cache measurement)", file=sys.stderr)
         return 1
-    return 1 if git_size is None else 0
+    return 1 if docker.incomplete or git_size is None else 0
 
 
 if __name__ == '__main__':
