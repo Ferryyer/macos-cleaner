@@ -34,7 +34,8 @@ Use a different `--path` only with approval for that exact scope. Exit 1 with `I
 - **Baseline & growth attribution**: Captures host identity, macOS version, boot time, swap usage, and `/System/Volumes/Data` allocation (`df -k` / `df -h`).
 - **Bounded cache & developer environment scanning**:
   - `scripts/analyze_caches.py` (`--user-only`, `--include-dev`, `--min-size`) inventories `~/Library/Caches`, `~/Library/Logs`, and developer caches while keeping failed/inaccessible reads explicitly marked as `unknown` rather than `0`.
-  - `scripts/analyze_dev_env.py` inspects Docker, package managers, and common project roots.
+  - `scripts/analyze_dev_env.py` requires approval for Docker, package managers and all five project roots listed in [the skill](SKILL.md). It lists up to ten `.git` directories over 10 MiB, with a subtotal for all matches. Exit 1 flags an incomplete Git scan or a failed cache size measurement. Preserve Git history even for large projects.
+    开发环境扫描须先获准读取全部固定范围。Git 扫描不完整或缓存计量失败时退出码为 1。目录占用不能当作可回收空间，项目历史需保留。
   - `scripts/find_app_remnants.py` surfaces candidate remnants across `/Applications`, `~/Applications`, and `~/Library` state directories.
   - `scripts/analyze_large_files.py` (`--threshold`, `--path`) discovers large files inside an explicitly approved root; incomplete `find`/`stat` passes exit `1` rather than reporting a false clean state.
   - `scripts/cleanup_report.py` records local before/after snapshots for `/System/Volumes/Data` (or an explicit `--volume`).
