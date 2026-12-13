@@ -7,7 +7,7 @@ Checks:
 - Homebrew cache
 - npm cache
 - pip cache
-- Old .git directories in archived projects
+- Large .git directories in common project roots
 
 Usage:
     uv run scripts/analyze_dev_env.py
@@ -21,10 +21,11 @@ Run only after that complete fixed scope is approved. For a narrower task,
 use the dedicated commands/reference instead of this aggregate helper.
 """
 
-import os
-import sys
-import subprocess
 import json
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -56,15 +57,17 @@ def run_command(cmd):
 
 
 def get_dir_size(path):
-    """Get directory size using du command."""
-    output = run_command(['du', '-sk', path])
-    if output:
-        try:
-            size_kb = int(output.split()[0])
-            return size_kb * 1024  # Convert to bytes
-        except (ValueError, IndexError):
-            pass
-    return 0
+    """Return allocated bytes, or None if du could not measure the whole path."""
+    try:
+        result = subprocess.run(['du', '-sk', path], capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+    # du also echoes the filename, which need not be valid UTF-8 or a single line.
+    fields = result.stdout.split(maxsplit=1)
+    if result.returncode or not fields or not fields[0].isdigit():
+        return None
+    return int(fields[0]) * 1024
 
 
 def check_docker():
@@ -209,64 +212,83 @@ def check_pip():
     return 0
 
 
+def find_git_dirs(root):
+    """Keep only complete path records, including when find stops early."""
+    try:
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
+        return [], []
+    except OSError:
+        return [], ['cannot inspect root']
+    if stat.S_ISLNK(mode):
+        return [], ['skipped symbolic link root']
+    if not stat.S_ISDIR(mode):
+        return [], []
+
+    issues = []
+    try:
+        result = subprocess.run(
+            ['find', str(root), '-maxdepth', '3', '-type', 'd', '-name', '.git',
+             '-print0', '-prune'],
+            capture_output=True, timeout=30, check=False,
+        )
+        output = result.stdout
+        if result.returncode:
+            issues.append(f'find exited {result.returncode}')
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or b''
+        issues.append('find timed out')
+    except OSError:
+        return [], ['cannot run find']
+
+    records = output.split(b'\0')
+    if records.pop():
+        issues.append('incomplete path')
+    return [Path(os.fsdecode(record)) for record in records if record], issues
+
+
 def check_old_git_repos():
-    """Find large .git directories in archived projects."""
-    print("\n📁 Old Git Repositories")
+    """Report large Git directories without assuming the projects are archived."""
+    print("\n📁 Git History")
     print("=" * 50)
 
     home = Path.home()
-    common_project_dirs = [
-        home / 'Projects',
-        home / 'workspace',
-        home / 'dev',
-        home / 'src',
-        home / 'code'
-    ]
-
     git_repos = []
-    total_size = 0
+    issues = []
+    for name in ('Projects', 'workspace', 'dev', 'src', 'code'):
+        paths, problems = find_git_dirs(home / name)
+        issues.extend(f'{name}: {problem}' for problem in problems)
+        for path in paths:
+            size = get_dir_size(path)
+            if size is None:
+                issues.append(f'could not measure {str(path.relative_to(home))!r}')
+            elif size > 10 * 1024 * 1024:
+                git_repos.append((path.relative_to(home), size))
 
-    for project_dir in common_project_dirs:
-        if not project_dir.exists():
-            continue
-
-        # Find .git directories
-        try:
-            result = subprocess.run(
-                ['find', str(project_dir), '-name', '.git', '-type', 'd', '-maxdepth', 3],
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-            if result.returncode == 0:
-                for git_path in result.stdout.strip().split('\n'):
-                    if git_path:
-                        size = get_dir_size(git_path)
-                        if size > 10 * 1024 * 1024:  # > 10 MB
-                            git_repos.append((git_path, size))
-                            total_size += size
-        except subprocess.TimeoutExpired:
-            continue
+    total_size = sum(size for _, size in git_repos)
+    if issues:
+        print("INCOMPLETE SCAN (Git history)", file=sys.stderr)
+        for issue in issues:
+            print(f"   - {issue}", file=sys.stderr)
 
     if git_repos:
-        # Sort by size
-        git_repos.sort(key=lambda x: x[1], reverse=True)
-
-        print(f"   Found {len(git_repos)} .git directories > 10 MB")
-        print(f"\n   Top 10 largest:")
+        git_repos.sort(key=lambda item: (-item[1], item[0]))
+        print(f"   Found {len(git_repos)} .git directories > 10 MiB")
+        print("\n   Top 10 largest (relative to home):")
         for path, size in git_repos[:10]:
-            # Get parent directory name (project name)
-            project_name = Path(path).parent.name
-            print(f"   - {project_name:<30} {format_size(size)}")
+            print(f"   - {str(path)!r:<30} {format_size(size)}")
 
-        print(f"\n   Total: {format_size(total_size)}")
-        print(f"\n💡 If these are archived projects, preserve history:")
-        print(f"   1. Verify every local commit/branch exists in a remote or bundle")
-        print(f"   2. Archive the whole project instead of deleting only .git")
+        label = "Known lower bound (incomplete)" if issues else "Measured allocation"
+        print(f"\n   {label} above threshold: {format_size(total_size)}")
+        print("\n💡 If these are archived projects, preserve history:")
+        print("   1. Verify every local commit/branch exists in a remote or bundle")
+        print("   2. Archive the whole project instead of deleting only .git")
+    elif issues:
+        print("   Git history size unknown (incomplete scan)")
     else:
         print("   No large .git directories found in common project locations")
 
-    return total_size
+    return None if issues else total_size
 
 
 def main():
@@ -302,7 +324,10 @@ def main():
     print("   2. Package manager caches are rebuildable; confirm redownload cost")
     print("   3. Preserve .git history; archive the whole obsolete project")
 
-    return 0
+    if any(size is None for size in (brew_size, npm_size, pip_size)):
+        print("INCOMPLETE SCAN (package cache measurement)", file=sys.stderr)
+        return 1
+    return 1 if git_size is None else 0
 
 
 if __name__ == '__main__':
