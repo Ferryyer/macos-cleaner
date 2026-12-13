@@ -36,7 +36,8 @@ Use a different `--path` only with approval for that exact scope. Exit 1 with `I
   - `scripts/analyze_caches.py` (`--user-only`, `--include-dev`, `--min-size`) inventories `~/Library/Caches`, `~/Library/Logs`, and developer caches while keeping failed/inaccessible reads explicitly marked as `unknown` rather than `0`.
   - `scripts/analyze_dev_env.py` requires approval for Docker, package managers and all five project roots listed in [the skill](SKILL.md). It lists up to ten `.git` directories over 10 MiB, with a subtotal for all matches. Exit 1 flags an incomplete Git scan or a failed cache size measurement. Preserve Git history even for large projects.
     开发环境扫描须先获准读取全部固定范围。Git 扫描不完整或缓存计量失败时退出码为 1。目录占用不能当作可回收空间，项目历史需保留。
-  - `scripts/find_app_remnants.py` surfaces candidate remnants across `/Applications`, `~/Applications`, and `~/Library` state directories.
+  - `scripts/find_app_remnants.py` compares directory names with top-level applications in `/Applications` and `~/Applications`. Review unmatched directories manually. A nested app or shared service may still use them. Exit 1 flags incomplete inventory or measurements.
+    此项须先批准两个应用目录和四个应用数据目录。结果只供核对归属。应用标识缺失或读取不完整时返回 1，请保留归属未明的数据。
   - `scripts/analyze_large_files.py` (`--threshold`, `--path`) discovers large files inside an explicitly approved root; incomplete `find`/`stat` passes exit `1` rather than reporting a false clean state.
   - `scripts/cleanup_report.py` records local before/after snapshots for `/System/Volumes/Data` (or an explicit `--volume`).
 
