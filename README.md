@@ -33,7 +33,11 @@ Use a different `--path` only with approval for that exact scope. Exit 1 with `I
 ### 1. Read-Only Disk Auditing
 - **Baseline & growth attribution**: Captures host identity, macOS version, boot time, swap usage, and `/System/Volumes/Data` allocation (`df -k` / `df -h`).
 - **Bounded cache & developer environment scanning**:
-  - `scripts/analyze_caches.py` (`--user-only`, `--include-dev`, `--min-size`) inventories `~/Library/Caches`, `~/Library/Logs`, and developer caches while keeping failed/inaccessible reads explicitly marked as `unknown` rather than `0`.
+  - [Cache inventory](scripts/analyze_caches.py) measures user caches and logs. Use `--user-only` to omit system caches. Add `--include-dev` only for approved developer cache paths. The `--min-size` threshold uses non-negative whole MiB. Nested paths covered by a measured root stay out of the subtotal. A protected nested tool cache keeps its parent marked **keep**. The system list shows up to ten known rows and all unknowns, with separate displayed and full measured subtotals.
+    Missing or unconfirmed tool paths, redirected directories and unreadable measurements are flagged for review. Exit 1 means incomplete. Reported allocations cannot predict physical space recovered on APFS.
+
+    仅盘点已批准的范围。`--user-only` 跳过系统缓存，`--include-dev` 增加开发工具缓存。大小阈值按非负整数 MiB 计算。父目录测量成功后不重复计入子目录，嵌套的重点保留项会使父目录也标为 **keep**。系统缓存区分前十项小计与全部已测项合计。未确认的路径或读数不完整时返回 1。请勿将分配量当作 APFS 实际可释放空间。
+
   - [Developer inventory](scripts/analyze_dev_env.py) requires approval for Docker, package managers and all five project roots in [the skill](SKILL.md). It reports distinct visible image IDs and the engine’s image allocation separately. An empty image list can still have allocated layers. Docker’s rounded 1.2 GB is about 1.1 GiB. Build cache stays separate. Neither figure predicts free space on the host.
     Missing tools are skipped. A failed Docker query, ambiguous cache path, failed size measurement or incomplete Git scan produces exit 1 with known readings preserved. The Git subtotal includes every match over 10 MiB, with up to ten shown. Preserve project history.
     开发环境盘点须先获准读取全部固定范围。镜像按可见 ID 去重，列表为空时仍单独查询引擎占用。构建缓存另列，不能据此推算宿主机可释放空间。工具缺失时跳过，查询失败、缓存路径不明确、计量失败或 Git 扫描不完整时保留已知结果并返回 1。Git 小计涵盖全部超过 10 MiB 的匹配项，最多展示十项，请保留项目历史。

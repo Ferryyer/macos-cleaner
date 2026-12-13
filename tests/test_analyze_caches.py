@@ -39,7 +39,7 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual('', diagnostic)
                 run.assert_called_once_with(
                     ['du', '-sk', '/fixture/cache'], capture_output=True,
-                    text=True, timeout=30,
+                    timeout=30,
                 )
 
     def test_nonzero_partial_output_is_unknown_with_permission_diagnostic(self):
@@ -64,6 +64,25 @@ class MeasurementTests(unittest.TestCase):
                 size, diagnostic, _ = self.measure(subprocess.CompletedProcess([], 0, output, ''))
                 self.assertIsNone(size)
                 self.assertIn('invalid du output', diagnostic)
+
+    def test_successful_output_must_belong_to_the_requested_path(self):
+        for output in (b'1024', b'7\t/other\n', b'7\t/fixture/cache\n9\t/other\n',
+                       b'1_000\t/fixture/cache\n', b'1\t\xff\n'):
+            with self.subTest(output=output):
+                size, diagnostic, _ = self.measure(subprocess.CompletedProcess([], 0, output, b''))
+                self.assertIsNone(size)
+                self.assertIn('invalid du output', diagnostic)
+
+    def test_raw_filename_bytes_and_embedded_line_breaks_are_preserved(self):
+        raw = b'/fixture/caches/odd \tline\n\xff'
+        response = subprocess.CompletedProcess([], 0, b'17\t' + raw + b'\n', b'')
+        with patch.object(CACHES.subprocess, 'run', return_value=response):
+            self.assertEqual(17 * 1024, CACHES.get_dir_size(os.fsdecode(raw)))
+
+    def test_decoder_failure_is_unknown_even_before_subprocess_returns(self):
+        size, diagnostic, _ = self.measure(UnicodeDecodeError('utf8', b'\xff', 0, 1, 'fixture'))
+        self.assertIsNone(size)
+        self.assertIn('unknown', diagnostic)
 
     def test_execution_error_is_unknown(self):
         size, diagnostic, _ = self.measure(PermissionError('execution denied'))
@@ -128,6 +147,31 @@ class ScanTests(unittest.TestCase):
             self.assertEqual([], unresolved)
             measure.assert_called_once_with(str(outside))
 
+    def test_directory_aliases_use_the_same_device_and_inode(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root, 'shared')
+            target.mkdir()
+            specs = [('one', str(target), None), ('two', str(target).upper(), None)]
+            with patch.object(CACHES, 'resolve_dev_cache_paths', return_value=specs), \
+                    patch.object(CACHES.os, 'stat', return_value=target.stat()), \
+                    patch.object(CACHES, 'get_dir_size', return_value=123) as measure:
+                rows, unresolved = CACHES.analyze_xdg_dev_caches(0)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][2], 123)
+            self.assertEqual(unresolved, [])
+            measure.assert_called_once()
+
+    def test_developer_lookups_distinguish_colored_paths_and_ambiguous_results(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'HOME': root}, clear=True):
+            cache = str(Path(root, 'directory with spaces'))
+            output = subprocess.CompletedProcess([], 0, f'\x1b[33m{cache}\x1b[0m\n', '')
+            ambiguous = subprocess.CompletedProcess([], 0, f'{cache}\n{cache}\n', '')
+            for failure in (ambiguous, UnicodeDecodeError('utf8', b'\xff', 0, 1, 'fixture')):
+                with patch.object(CACHES.subprocess, 'run', side_effect=[output, failure]):
+                    specs = CACHES.resolve_dev_cache_paths()
+                self.assertEqual(specs[0][1:], (cache, None))
+                self.assertIsNotNone(specs[1][2])
+
     def test_developer_path_permission_failure_is_unknown(self):
         stderr = io.StringIO()
         with patch.object(CACHES, 'resolve_dev_cache_paths', return_value=[('uv', '/fixture/uv', None)]), \
@@ -138,11 +182,77 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([], unresolved)
         self.assertIn('path denied', stderr.getvalue())
 
+    def test_nested_developer_paths_are_counted_once_in_either_order(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root, 'cache')
+            child = parent / 'inner'
+            sibling = Path(root, 'cache-other')
+            child.mkdir(parents=True)
+            sibling.mkdir()
+            paths = [('inner', str(child), None), ('parent', str(parent), None),
+                     ('sibling', str(sibling), None)]
+            for specs in (paths, paths[::-1]):
+                with self.subTest(specs=specs), \
+                        patch.object(CACHES, 'resolve_dev_cache_paths', return_value=specs), \
+                        patch.object(CACHES, 'get_dir_size', return_value=10) as measure:
+                    rows, unresolved = CACHES.analyze_xdg_dev_caches(0)
+                    self.assertEqual({name for name, _, _ in rows}, {'parent', 'sibling'})
+                    self.assertEqual(20, sum(row[2] for row in rows))
+                    self.assertEqual(measure.call_count, 2)
+                    self.assertEqual(unresolved, [])
+
+    def test_failed_parent_does_not_hide_a_measurable_child(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = Path(root, 'tool')
+            child = parent / 'inside'
+            child.mkdir(parents=True)
+            specs = [('child', str(child), None), ('parent', str(parent), None)]
+            with patch.object(CACHES, 'resolve_dev_cache_paths', return_value=specs), \
+                    patch.object(CACHES, 'get_dir_size', side_effect=lambda p: None if p == str(parent) else 12):
+                rows, unresolved = CACHES.analyze_xdg_dev_caches(0)
+        self.assertEqual([('child', str(child), 12), ('parent', str(parent), None)], rows)
+        self.assertEqual([], unresolved)
+
+    def test_developer_roots_cannot_expand_scan_scope_or_repeat_logs(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'HOME': root}):
+            logs = Path(root, 'Library/Logs/app')
+            logs.mkdir(parents=True)
+            unverified = Path(root, 'fallback')
+            unverified.mkdir()
+            specs = [('home', root, None), ('log', str(logs), None), ('relative', 'cache', None),
+                     ('missing', None, 'no path'), ('guessed', str(unverified), 'unconfirmed')]
+            with patch.object(CACHES, 'resolve_dev_cache_paths', return_value=specs), \
+                    patch.object(CACHES, 'get_dir_size') as measure:
+                rows, unresolved = CACHES.analyze_xdg_dev_caches(0)
+            self.assertEqual(rows, [])
+            self.assertEqual({name for name, _, _ in unresolved}, {'home', 'relative', 'missing', 'guessed'})
+            measure.assert_not_called()
+
+    def test_symlinks_are_not_measured_as_the_target_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root, 'Caches')
+            target = Path(root, 'target')
+            base.mkdir()
+            target.mkdir()
+            link = base / 'redirect'
+            link.symlink_to(target, target_is_directory=True)
+            with patch.object(CACHES, 'get_dir_size') as measure, redirect_stderr(io.StringIO()):
+                rows = CACHES.analyze_cache_dir(str(base), 10**10)
+                self.assertEqual(rows, [('redirect', str(link), None)])
+                with patch.object(CACHES, 'resolve_dev_cache_paths',
+                                  return_value=[('redirect', str(link), None)]):
+                    rows, unresolved = CACHES.analyze_xdg_dev_caches(0)
+            self.assertEqual(rows, [])
+            self.assertIn('link', unresolved[0][2])
+            measure.assert_not_called()
+
 
 class ReportTests(unittest.TestCase):
     def invoke(self, home, args, measurement, dev_specs=(), scan=None):
         stdout, stderr = io.StringIO(), io.StringIO()
-        expand = lambda p: str(home / p[2:]) if p.startswith('~/') else str(home) if p == '~' else p
+        def expand(p):
+            return str(home / p[2:]) if p.startswith('~/') else str(home) if p == '~' else p
+
         with patch('sys.argv', ['analyze_caches.py', *args]), \
                 patch.object(CACHES.os.path, 'expanduser', side_effect=expand), \
                 patch.object(CACHES, 'get_dir_size', side_effect=measurement), \
@@ -163,7 +273,7 @@ class ReportTests(unittest.TestCase):
             sizes = {'large': 2 * 1024**2, 'failed': None, 'small': 1024}
             code, output, _ = self.invoke(home, ['--user-only', '--min-size', '1'], lambda p: sizes[Path(p).name])
         self.assertEqual(1, code)
-        for text in ('failed', 'unknown', 'lower bound', 'Scan incomplete', '2.0 MB'):
+        for text in ('failed', 'unknown', 'lower bound', 'Scan incomplete', '2.0 MiB'):
             self.assertIn(text, output)
         self.assertNotIn('No cache directories found', output)
 
@@ -203,6 +313,46 @@ class ReportTests(unittest.TestCase):
         self.assertIn('Size: unknown', output)
         self.assertIn('logs denied', diagnostic)
 
+    def test_developer_report_explains_omissions_without_counting_them(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            parent = home / 'shared'
+            child = parent / 'uv'
+            child.mkdir(parents=True)
+            specs = [('inner', str(child), None), ('outer', str(parent), None),
+                     ('guess', str(home / 'guess'), 'unconfirmed')]
+            calls = []
+
+            def measure(path):
+                calls.append(path)
+                return 12 * 1024**2
+
+            code, output, _ = self.invoke(home, ['--user-only', '--include-dev'], measure, specs)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [str(parent)])
+        self.assertIn('Overlapping paths excluded', output)
+        self.assertIn(str(child), output)
+        self.assertIn('unconfirmed', output)
+        self.assertIn('Known developer-cache lower bound above threshold (incomplete): 12.0 MiB', output)
+        self.assertNotIn('24.0 MiB', output)
+
+    def test_nested_preserve_label_reaches_the_visible_parent_row(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            user = home / 'Library/Caches/browser-cache'
+            dev = home / 'shared-cache'
+            for path in (user / 'tools', dev / 'nested'):
+                path.mkdir(parents=True)
+            specs = [('shared-cache', str(dev), None), ('uv', str(dev / 'nested'), None),
+                     ('playwright', str(user / 'tools'), None)]
+            code, output, _ = self.invoke(home, ['--user-only', '--include-dev'],
+                                          lambda p: 15 * 1024**2, specs)
+            self.assertEqual(code, 0)
+            for name in ('shared-cache', 'browser-cache'):
+                line = next(row for row in output.splitlines() if row.startswith(name))
+                self.assertIn('keep', line)
+                self.assertNotIn('rebuildable', line)
+
     def test_unknown_dev_cache_is_visible_and_not_summed(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
@@ -216,7 +366,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn('uv', output)
         self.assertIn('unknown', output)
         self.assertIn('keep', output)
-        self.assertIn('Known developer-cache lower bound above threshold (incomplete): 2.0 MB', output)
+        self.assertIn('Known developer-cache lower bound above threshold (incomplete): 2.0 MiB', output)
         self.assertNotIn('No developer caches above', output)
 
     def test_unresolved_dev_paths_cannot_claim_empty_complete_scan(self):
@@ -240,7 +390,17 @@ class ReportTests(unittest.TestCase):
         self.assertIn('unknown', output)
         self.assertIn('2 more measured entries', output)
         self.assertIn('Known displayed system-cache lower bound (incomplete)', output)
-        self.assertIn('155.0 MB', output)
+        self.assertIn('155.0 MiB', output)
+        self.assertIn('Known system-cache lower bound above threshold (incomplete): 174.0 MiB', output)
+
+    def test_negative_threshold_rejected_before_any_scan(self):
+        with patch('sys.argv', ['analyze_caches.py', '--min-size', '-1']), \
+                patch.object(CACHES, 'analyze_cache_dir', side_effect=AssertionError('unexpected scan')), \
+                redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                CACHES.main()
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn('non-negative', errors.getvalue())
 
     def test_real_cli_exit_and_diagnostics_use_isolated_fake_du(self):
         with tempfile.TemporaryDirectory() as root:
