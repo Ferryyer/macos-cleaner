@@ -34,8 +34,9 @@ Use a different `--path` only with approval for that exact scope. Exit 1 with `I
 - **Baseline & growth attribution**: Captures host identity, macOS version, boot time, swap usage, and `/System/Volumes/Data` allocation (`df -k` / `df -h`).
 - **Bounded cache & developer environment scanning**:
   - `scripts/analyze_caches.py` (`--user-only`, `--include-dev`, `--min-size`) inventories `~/Library/Caches`, `~/Library/Logs`, and developer caches while keeping failed/inaccessible reads explicitly marked as `unknown` rather than `0`.
-  - `scripts/analyze_dev_env.py` requires approval for Docker, package managers and all five project roots listed in [the skill](SKILL.md). It lists up to ten `.git` directories over 10 MiB, with a subtotal for all matches. Exit 1 flags an incomplete Git scan or a failed cache size measurement. Preserve Git history even for large projects.
-    开发环境扫描须先获准读取全部固定范围。Git 扫描不完整或缓存计量失败时退出码为 1。目录占用不能当作可回收空间，项目历史需保留。
+  - [Developer inventory](scripts/analyze_dev_env.py) requires approval for Docker, package managers and all five project roots in [the skill](SKILL.md). It reports distinct visible image IDs and the engine’s image allocation separately. An empty image list can still have allocated layers. Docker’s rounded 1.2 GB is about 1.1 GiB. Build cache stays separate. Neither figure predicts free space on the host.
+    Missing tools are skipped. A failed Docker query, ambiguous cache path, failed size measurement or incomplete Git scan produces exit 1 with known readings preserved. The Git subtotal includes every match over 10 MiB, with up to ten shown. Preserve project history.
+    开发环境盘点须先获准读取全部固定范围。镜像按可见 ID 去重，列表为空时仍单独查询引擎占用。构建缓存另列，不能据此推算宿主机可释放空间。工具缺失时跳过，查询失败、缓存路径不明确、计量失败或 Git 扫描不完整时保留已知结果并返回 1。Git 小计涵盖全部超过 10 MiB 的匹配项，最多展示十项，请保留项目历史。
   - `scripts/find_app_remnants.py` compares directory names with top-level applications in `/Applications` and `~/Applications`. Review unmatched directories manually. A nested app or shared service may still use them. Exit 1 flags incomplete inventory or measurements.
     此项须先批准两个应用目录和四个应用数据目录。结果只供核对归属。应用标识缺失或读取不完整时返回 1，请保留归属未明的数据。
   - `scripts/analyze_large_files.py` (`--threshold`, `--path`) discovers large files inside an explicitly approved root; incomplete `find`/`stat` passes exit `1` rather than reporting a false clean state.
