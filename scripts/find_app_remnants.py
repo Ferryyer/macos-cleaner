@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Find orphaned application support files and preferences.
+List unmatched application data directories for manual review.
 
 This script identifies directories in ~/Library that may belong to
 uninstalled applications.
@@ -16,15 +16,18 @@ Read scope:
 Run only after that complete fixed scope is approved.
 
 Options:
-    --min-size    Minimum size in MB to report (default: 10)
+    --min-size    Minimum size in MiB to report (default: 10)
 """
 
-import os
-import sys
-import subprocess
 import argparse
+import os
 import plistlib
+import stat
+import subprocess
+import sys
 from pathlib import Path
+
+SYSTEM_APPS = Path('/Applications')
 
 
 def format_size(bytes_size):
@@ -37,32 +40,34 @@ def format_size(bytes_size):
 
 
 def get_dir_size(path):
-    """Get directory size using du command."""
+    """Return allocated bytes, or None if du could not measure the whole path."""
     try:
-        result = subprocess.run(
-            ['du', '-sk', path],
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-        if result.returncode == 0:
-            size_kb = int(result.stdout.split()[0])
-            return size_kb * 1024
-        return 0
-    except (subprocess.TimeoutExpired, ValueError, IndexError):
-        return 0
+        result = subprocess.run(['du', '-sk', path], capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+    # du also echoes the filename, which need not be valid UTF-8 or a single line.
+    fields = result.stdout.split(maxsplit=1)
+    if result.returncode or not fields or not fields[0].isdigit():
+        return None
+    return int(fields[0]) * 1024
 
 
 def get_bundle_identifier(app_path):
     """Read CFBundleIdentifier from an app bundle when available."""
-    info_plist = app_path / 'Contents' / 'Info.plist'
+    contents = app_path / 'Contents'
+    info_plist = contents / 'Info.plist'
     try:
+        if (not stat.S_ISDIR(app_path.lstat().st_mode)
+                or not stat.S_ISDIR(contents.lstat().st_mode)
+                or not stat.S_ISREG(info_plist.lstat().st_mode)):
+            return None
         with info_plist.open('rb') as f:
             info = plistlib.load(f)
     except Exception:
         return None
 
-    bundle_id = info.get('CFBundleIdentifier')
+    bundle_id = info.get('CFBundleIdentifier') if isinstance(info, dict) else None
     if isinstance(bundle_id, str) and bundle_id.strip():
         return bundle_id.strip()
     return None
@@ -72,18 +77,7 @@ def _empty_installed_apps():
     return {
         'names': set(),
         'bundle_ids': set(),
-    }
-
-
-def _coerce_installed_apps(installed_apps):
-    if isinstance(installed_apps, dict):
-        return {
-            'names': set(installed_apps.get('names', set())),
-            'bundle_ids': set(installed_apps.get('bundle_ids', set())),
-        }
-    return {
-        'names': set(installed_apps),
-        'bundle_ids': set(),
+        'issues': [],
     }
 
 
@@ -92,6 +86,8 @@ def _add_app_bundle(installed_apps, app_path):
     bundle_id = get_bundle_identifier(app_path)
     if bundle_id:
         installed_apps['bundle_ids'].add(bundle_id)
+    else:
+        installed_apps['issues'].append(f'unknown bundle identifier for {app_path.name!r}')
 
 
 def _matches_bundle_identifier(dir_name, bundle_id):
@@ -103,24 +99,35 @@ def _matches_bundle_identifier(dir_name, bundle_id):
     return normalize_name(dir_name) == normalize_name(bundle_id)
 
 
+def directory_entries(root, issues):
+    """List one level only. An absent optional directory is a normal case."""
+    try:
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
+        if root == SYSTEM_APPS:
+            issues.append("missing system Applications directory")
+        return
+    except OSError:
+        issues.append(f'cannot inspect {str(root)!r}')
+        return
+    if not stat.S_ISDIR(mode):
+        issues.append(f'skipped non-directory or linked root {str(root)!r}')
+        return
+    try:
+        with os.scandir(root) as entries:
+            yield from entries
+    except OSError:
+        issues.append(f'cannot finish reading {str(root)!r}')
+
+
 def get_installed_apps():
-    """Get installed application names and bundle identifiers."""
+    """Collect top-level bundles within the two approved application roots."""
     apps = _empty_installed_apps()
-
-    # System applications
-    system_app_dir = Path('/Applications')
-    if system_app_dir.exists():
-        for app in system_app_dir.iterdir():
-            if app.suffix == '.app':
+    for root in (SYSTEM_APPS, Path.home() / 'Applications'):
+        for entry in directory_entries(root, apps['issues']):
+            app = Path(entry.path)
+            if app.suffix.lower() == '.app':
                 _add_app_bundle(apps, app)
-
-    # User applications
-    user_app_dir = Path.home() / 'Applications'
-    if user_app_dir.exists():
-        for app in user_app_dir.iterdir():
-            if app.suffix == '.app':
-                _add_app_bundle(apps, app)
-
     return apps
 
 
@@ -130,44 +137,31 @@ def normalize_name(name):
 
     Examples:
         'Google Chrome' -> 'googlechrome'
-        'com.apple.Safari' -> 'safari'
+        'com.apple.Safari' -> 'applesafari'
     """
+    name = name.casefold()
     # Remove common prefixes
     for prefix in ['com.', 'org.', 'net.', 'io.']:
-        if name.startswith(prefix):
-            name = name[len(prefix):]
+        name = name.removeprefix(prefix)
 
     # Remove non-alphanumeric
-    name = ''.join(c for c in name if c.isalnum())
-
-    return name.lower()
+    return ''.join(c for c in name if c.isalnum())
 
 
-def is_likely_orphaned(dir_name, installed_apps):
-    """
-    Check if directory is likely orphaned.
-
-    Returns:
-        (is_orphaned, confidence, reason)
-        confidence: 'high' | 'medium' | 'low'
-    """
-    installed = _coerce_installed_apps(installed_apps)
+def matches_known_app(dir_name, installed):
+    """A positive match excludes a path. A mismatch cannot establish ownership."""
     norm_dir = normalize_name(dir_name)
 
-    # Bundle identifiers are common in Containers and Saved Application State.
+    if not norm_dir:
+        return False
     for bundle_id in installed['bundle_ids']:
         if _matches_bundle_identifier(dir_name, bundle_id):
-            return (
-                False,
-                None,
-                f"Matches installed app bundle identifier: {bundle_id}"
-            )
+            return True
 
-    # Check display-name matches.
     for app in installed['names']:
         norm_app = normalize_name(app)
         if norm_app and (norm_app in norm_dir or norm_dir in norm_app):
-            return (False, None, f"Matches installed app: {app}")
+            return True
 
     # System/common directories to always keep
     system_dirs = {
@@ -177,138 +171,77 @@ def is_likely_orphaned(dir_name, installed_apps):
         'cloudkit', 'icloud', 'appstore', 'systemmigration'
     }
 
-    if any(sys_dir in norm_dir for sys_dir in system_dirs):
-        return (False, None, "System/built-in application")
-
-    # If we get here, likely orphaned
-    return (True, 'medium', "No matching application found")
+    return any(sys_dir in norm_dir for sys_dir in system_dirs)
 
 
-def analyze_library_dir(library_path, min_size_bytes, installed_apps):
-    """
-    Analyze a Library subdirectory for orphaned data.
-
-    Args:
-        library_path: Path to scan (e.g., ~/Library/Application Support)
-        min_size_bytes: Minimum size to report
-        installed_apps: Dict with installed app names and bundle identifiers
-
-    Returns:
-        List of (name, path, size, confidence, reason) tuples
-    """
-    if not os.path.exists(library_path):
-        return []
-
+def analyze_library_dir(library_path, min_size_bytes, installed_apps, issues):
+    """Measure unmatched directories and retain incomplete observations."""
     results = []
+    for entry in directory_entries(library_path, issues):
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            issues.append(f'cannot inspect {entry.path!r}')
+            continue
+        if matches_known_app(entry.name, installed_apps):
+            continue
+        size = get_dir_size(entry.path)
+        if size is None:
+            issues.append(f'unknown size for {entry.path!r}')
+        elif size >= min_size_bytes:
+            results.append((entry.name, size))
 
-    try:
-        for entry in os.scandir(library_path):
-            if entry.is_dir():
-                size = get_dir_size(entry.path)
-                if size >= min_size_bytes:
-                    is_orphaned, confidence, reason = is_likely_orphaned(
-                        entry.name,
-                        installed_apps
-                    )
-                    if is_orphaned:
-                        results.append((
-                            entry.name,
-                            entry.path,
-                            size,
-                            confidence,
-                            reason
-                        ))
-    except PermissionError:
-        print(f"⚠️  Permission denied: {library_path}", file=sys.stderr)
-        return []
-
-    # Sort by size descending
-    results.sort(key=lambda x: x[2], reverse=True)
-    return results
+    return sorted(results, key=lambda item: (-item[1], item[0]))
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='Find orphaned application data'
-    )
-    parser.add_argument(
-        '--min-size',
-        type=int,
-        default=10,
-        help='Minimum size in MB to report (default: 10)'
-    )
+    parser = argparse.ArgumentParser(description='Review unmatched application directories')
+    parser.add_argument('--min-size', type=int, default=10,
+                        help='Minimum size in MiB to report (default 10)')
     args = parser.parse_args()
-
+    if args.min_size < 0:
+        parser.error('--min-size must be non-negative')
     min_size_bytes = args.min_size * 1024 * 1024
 
-    print("🔍 Searching for Orphaned Application Data")
-    print("=" * 70)
+    print("🔍 Application data for manual review")
+    print("Matching uses top-level applications in /Applications and ~/Applications only.")
+    print("Unmatched directories may still belong to installed apps or shared services.")
+    installed = get_installed_apps()
+    issues = list(installed['issues'])
+    print(f"Found {len(installed['names'])} names and {len(installed['bundle_ids'])} bundle identifiers")
+    if issues:
+        print("Application inventory incomplete. Ownership remains unknown.")
 
-    # Get installed apps
-    print("Scanning installed applications...")
-    installed_apps = get_installed_apps()
-    print(
-        f"Found {len(installed_apps['names'])} installed applications "
-        f"and {len(installed_apps['bundle_ids'])} bundle identifiers\n"
-    )
-
-    # Directories to check
-    library_dirs = {
-        'Application Support': Path.home() / 'Library' / 'Application Support',
-        'Containers': Path.home() / 'Library' / 'Containers',
-        'Preferences': Path.home() / 'Library' / 'Preferences',
-        'Saved Application State': Path.home() / 'Library' / 'Saved Application State'
-    }
-
-    all_orphans = []
-    total_size = 0
-
-    for category, path in library_dirs.items():
-        print(f"\n📂 {category}")
-        print("-" * 70)
-
-        orphans = analyze_library_dir(path, min_size_bytes, installed_apps)
-
-        if orphans:
-            print(f"{'Name':<40} {'Size':<12} {'Confidence'}")
-            print("-" * 70)
-
-            for name, full_path, size, confidence, reason in orphans:
-                conf_icon = {'high': '🔴', 'medium': '🟡', 'low': '🟢'}[confidence]
-                # Truncate long names
-                display_name = name if len(name) <= 37 else name[:34] + "..."
-                print(f"{display_name:<40} {format_size(size):<12} {conf_icon} {confidence}")
-
-                all_orphans.append((category, name, full_path, size, confidence, reason))
+    library = Path.home() / 'Library'
+    total_size = count = 0
+    try:
+        linked = stat.S_ISLNK(library.lstat().st_mode)
+    except FileNotFoundError:
+        linked = False
+    except OSError:
+        linked = True
+    if linked:
+        issues.append('cannot verify Library as an unlinked directory')
+    else:
+        for category in ('Application Support', 'Containers', 'Preferences', 'Saved Application State'):
+            print(f"\n📂 Library/{category}", flush=True)
+            entries = analyze_library_dir(library / category, min_size_bytes, installed, issues)
+            for name, size in entries:
+                print(f"   {name!r}  {format_size(size)}")
+                count += 1
                 total_size += size
-        else:
-            print("No orphaned data found above minimum size")
 
-    # Summary
-    print("\n\n📊 Summary")
-    print("=" * 70)
-    print(f"Total orphaned data found: {len(all_orphans)} items")
-    print(f"Total size:                {format_size(total_size)}")
-
-    if all_orphans:
-        print("\n\n🗑️  Recommended Deletions (Medium/High Confidence)")
-        print("=" * 70)
-
-        for category, name, path, size, confidence, reason in all_orphans:
-            if confidence in ['medium', 'high']:
-                print(f"\n{name}")
-                print(f"  Location: {path}")
-                print(f"  Size:     {format_size(size)}")
-                print(f"  Reason:   {reason}")
-                print(f"  ⚠️  Verify this app is truly uninstalled before deleting")
-
-        print("\n\n💡 Next Steps:")
-        print("   1. Double-check each item in /Applications and ~/Applications")
-        print("   2. Search Spotlight for the application name")
-        print("   3. Return exact candidates to the main skill's impact and confirmation gate")
-        print("      (a heuristic orphan result is not deletion authorization)")
-
-    return 0
+    if issues:
+        print("INCOMPLETE SCAN", file=sys.stderr)
+        for issue in issues:
+            print(f"   - {issue}", file=sys.stderr)
+    print(f"\nMeasured directories shown: {count}")
+    subtotal = "unknown" if issues and not count else format_size(total_size)
+    print(f"Path-accounted subtotal for displayed entries: {subtotal}")
+    print("Physical space release is unknown. Keep data until ownership and use are verified.")
+    print("Any cleanup proposal requires the skill's impact and confirmation gates.")
+    return 1 if issues else 0
 
 
 if __name__ == '__main__':
